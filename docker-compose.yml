@@ -1,12 +1,14 @@
 services:
   db:
-    image: postgres:15-alpine
+    image: postgres:18.6-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-vpub}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-yourpassword}
       POSTGRES_DB: ${POSTGRES_DB:-vpub}
     volumes:
-      - db_data:/var/lib/postgresql/data
+      # NOTE: postgres:18+ images require the mount at /var/lib/postgresql
+      # NOTE: Migration guide: https://vpub.mysh.dev/topics/22
+      - db_data:/var/lib/postgresql
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
