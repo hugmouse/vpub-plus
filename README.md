@@ -50,3 +50,19 @@ It's pretty minimal, but it has all the needed features.
 | **Boards management** – add, edit, delete boards for forums. Change their position, lock status and their content                                                                 | ![Boards management](https://github.com/user-attachments/assets/b932c9fd-3303-4472-a9cb-830b08f03abb)      |
 | **Forums management** – add, edit, delete forums. Change position and lock status                                                                                                 | ![Forums management](https://github.com/user-attachments/assets/d1677e7d-81d6-4c9a-9bb5-09543f2d90a9)      |
 | **Users management** – edit and delete users. Change their name, picture and about section                                                                                        | ![Users management](https://github.com/user-attachments/assets/d7903f04-e7d4-4b4c-9edc-a11dd8c328d6)       |
+
+### Building and publishing the container image
+
+`make image` builds and pushes the multi-platform image. It creates and uses a
+dedicated `docker-container` buildx builder (`BUILDER`) since the default `docker`
+driver cannot build multi-platform images or attach attestations. 
+
+It attaches an SPDX SBOM and max-mode SLSA provenance attestations for Docker Scout.
+
+Override the destination with `IMAGE`, for example:
+
+```sh
+make image IMAGE=hugmouse/vpub-plus:1.20
+```
+
+Use `make scan IMAGE=hugmouse/vpub-plus:1.20` to check a built image with Docker Scout.
