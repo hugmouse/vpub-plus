@@ -9,14 +9,14 @@
 package customBlackfriday
 
 import (
+	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
 	"io"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 	"vpub/syntax"
 
 	"github.com/microcosm-cc/bluemonday"
@@ -26,7 +26,19 @@ import (
 const cacheTTL = 5 * time.Minute
 const cleanupInterval = 1 * time.Minute
 
+var ugcPolicy = bluemonday.UGCPolicy()
 var rendererCache sync.Map
+
+const (
+	maxPrealloc  = 1 << 20
+	maxPooledBuf = 64 << 10
+)
+
+var renderedBufferPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
 
 type cacheEntry struct {
 	data      string
@@ -66,19 +78,43 @@ func (r *imageProxyRenderer) RenderNode(w io.Writer, node *blackfriday.Node, ent
 	if node.Type == blackfriday.Image && entering {
 		originalURL := string(node.Destination)
 		escapedURL := url.QueryEscape(originalURL)
-		node.Destination = fmt.Appendf(nil, "%s%s", syntax.ImageProxyURLBase, escapedURL)
+		dst := make([]byte, 0, len(syntax.ImageProxyURLBase)+len(escapedURL))
+		dst = append(dst, syntax.ImageProxyURLBase...)
+		node.Destination = append(dst, escapedURL...)
 	}
 	return r.Renderer.RenderNode(w, node, entering)
 }
 
-func (b *BlackfridayRenderer) Convert(gmiContent string, wrap bool) string {
-	h := sha256.New()
-	if _, err := h.Write([]byte(gmiContent)); err != nil {
-		return fmt.Errorf("SHA-256 hash error: %w", err).Error()
+func normalizeLineEndings(gmiContent string) []byte {
+	i := strings.Index(gmiContent, "\r\n")
+	if i < 0 {
+		return []byte(gmiContent)
 	}
-	sum := h.Sum(nil)
+	// Strip \r before \n in one pass/allocation since output is strictly shorter
+	out := make([]byte, 0, len(gmiContent))
+	s := gmiContent
+	for {
+		out = append(out, s[:i]...)
+		out = append(out, '\n')
+		s = s[i+2:]
+		i = strings.Index(s, "\r\n")
+		if i < 0 {
+			return append(out, s...)
+		}
+	}
+}
 
-	cacheKey := hex.EncodeToString(sum)
+func preallocSize(inputLen int) int {
+	if inputLen <= maxPrealloc/2 {
+		return inputLen * 2
+	}
+	return maxPrealloc
+}
+
+func (b *BlackfridayRenderer) Convert(gmiContent string, wrap bool) string {
+	// sha256.Sum256 only reads its input slice, so viewing gmiContent without
+	// copying avoids allocating the entire post just to compute the cache key.
+	cacheKey := sha256.Sum256(unsafe.Slice(unsafe.StringData(gmiContent), len(gmiContent)))
 
 	if cached, ok := rendererCache.Load(cacheKey); ok {
 		entry := cached.(cacheEntry)
@@ -87,25 +123,57 @@ func (b *BlackfridayRenderer) Convert(gmiContent string, wrap bool) string {
 		}
 	}
 
-	input := strings.ReplaceAll(gmiContent, "\r\n", "\n")
+	inputBytes := normalizeLineEndings(gmiContent)
 	params := blackfriday.HTMLRendererParameters{
 		Flags: blackfriday.CommonHTMLFlags,
 	}
 	base := blackfriday.NewHTMLRenderer(params)
-	proxy := &imageProxyRenderer{Renderer: base}
+	proxy := imageProxyRenderer{Renderer: base}
 
-	unsafe := blackfriday.Run(
-		[]byte(input),
-		blackfriday.WithRenderer(proxy),
+	// Parse does not use parser.renderer, so we avoid passing a boxed proxy to
+	// New and keep proxy on the stack.
+	parser := blackfriday.New(
 		blackfriday.WithExtensions(blackfriday.CommonExtensions),
 	)
-	safe := bluemonday.UGCPolicy().SanitizeBytes(unsafe)
+	ast := parser.Parse(inputBytes)
+	rendered := renderedBufferPool.Get().(*bytes.Buffer)
+	rendered.Reset()
+	rendered.Grow(preallocSize(len(inputBytes)))
+	proxy.RenderHeader(rendered, ast)
+	ast.Walk(func(node *blackfriday.Node, entering bool) blackfriday.WalkStatus {
+		return proxy.RenderNode(rendered, node, entering)
+	})
+	proxy.RenderFooter(rendered, ast)
+
+	var result string
+	if len(bytes.TrimSpace(rendered.Bytes())) == 0 {
+		result = rendered.String()
+	} else {
+		var sanitized strings.Builder
+		sanitizedPrealloc := rendered.Len()
+		if sanitizedPrealloc > maxPrealloc {
+			sanitizedPrealloc = maxPrealloc
+		}
+		sanitized.Grow(sanitizedPrealloc)
+		if err := ugcPolicy.SanitizeReaderToWriter(rendered, &sanitized); err == nil {
+			result = sanitized.String()
+			// Clone if bluemonday stripped most of a large input so the cached
+			// string does not pin a huge slack backing array in rendererCache.
+			if sanitized.Cap()-sanitized.Len() > 4096 && sanitized.Cap()/2 > sanitized.Len() {
+				result = strings.Clone(result)
+			}
+		}
+	}
+	if rendered.Cap() <= maxPooledBuf {
+		rendered.Reset()
+		renderedBufferPool.Put(rendered)
+	}
 
 	rendererCache.Store(cacheKey, cacheEntry{
-		data:      string(safe),
+		data:      result,
 		timestamp: time.Now(),
 	})
-	return string(safe)
+	return result
 }
 
 func (b *BlackfridayRenderer) Name() string {
