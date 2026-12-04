@@ -14,3 +14,5 @@ require (
 	github.com/gorilla/css v1.0.1 // indirect
 	golang.org/x/net v0.63.0 // indirect
 )
+
+replace github.com/russross/blackfriday/v2 => github.com/hugmouse/blackfriday-fork/v2 v2.1.1
